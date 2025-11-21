@@ -65,7 +65,7 @@ impl Connectivity for WiFi {
             .args(&[
                 "-t",
                 "-f",
-                "SSID,SIGNAL,BSSID",
+                "ACTIVE,SSID,SIGNAL,BSSID",
                 "dev",
                 "wifi",
                 // "list", // using interface gives us 0 results
@@ -79,9 +79,9 @@ impl Connectivity for WiFi {
 
         let mut networks = Vec::new();
         for line in stdout.lines() {
-            let mut parts = line.splitn(3, ':');
+            let mut parts = line.splitn(4, ':');
 
-            let (Some(ssid), Some(signal_str), Some(bssid)) = (parts.next(), parts.next(), parts.next()) else {
+            let (Some(active), Some(ssid), Some(signal_str), Some(bssid)) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
                 return Err(WifiConnectionError::Other {
                     kind: WifiError::IoError(
                         io::Error::new(
@@ -93,6 +93,7 @@ impl Connectivity for WiFi {
             };
 
             networks.push(NetworkInfo {
+                active: active == "yes",
                 ssid: ssid.to_string(),
                 mac_address: bssid.to_string(),
                 signal: signal_str.parse::<i32>().unwrap_or(0),

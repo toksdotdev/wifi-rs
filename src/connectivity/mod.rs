@@ -22,6 +22,7 @@ pub trait Connectivity: fmt::Debug {
 /// Ssid entry information
 #[derive(Debug)]
 pub struct NetworkInfo {
+    pub active: bool,
     pub ssid: String,
     pub mac_address: String,
     pub signal: i32,
