@@ -14,6 +14,18 @@ pub trait Connectivity: fmt::Debug {
 
     /// Disconnects from a wireless network currently connected to.
     fn disconnect(&self) -> Result<bool, WifiConnectionError>;
+
+    /// List available ssids
+    fn list_networks(&self) -> Result<Vec<NetworkInfo>, WifiConnectionError>;
+}
+
+/// Ssid entry information
+#[derive(Debug)]
+pub struct NetworkInfo {
+    pub active: bool,
+    pub ssid: String,
+    pub mac_address: String,
+    pub signal: i32,
 }
 
 /// Error that occurs when attempting to connect to a wireless network.
