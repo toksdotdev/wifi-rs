@@ -1,11 +1,7 @@
-
-**/target/*
+/target
 **/*.rs.bk
 Cargo.lock
-*.xml
 .env
-rls
 .vscode
 .idea
 **/.DS_Store
-crossbeam-channel

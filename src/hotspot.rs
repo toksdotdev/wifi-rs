@@ -1,13 +1,22 @@
-pub mod providers;
-
 use self::providers::prelude::HotspotConfig;
-use crate::platforms::{WifiError, WifiInterface};
+use crate::platform::{WifiError, WifiInterface};
 use std::fmt;
 
-/// Error that might occur when interacting managing wireless hotspot.
+pub mod providers {
+    pub mod prelude {
+        #[cfg(target_os = "linux")]
+        pub use crate::platform::linux::{Channel, HotspotBand, HotspotConfig};
+        #[cfg(target_os = "macos")]
+        pub use crate::platform::macos::HotspotConfig;
+        #[cfg(target_os = "windows")]
+        pub use crate::platform::windows::HotspotConfig;
+    }
+}
+
+/// Error that might occur when managing a wireless hotspot.
 #[derive(Debug)]
 pub enum WifiHotspotError {
-    /// Failed to ceate wireless hotspot.s
+    /// Failed to create wireless hotspot.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     CreationFailed,
 

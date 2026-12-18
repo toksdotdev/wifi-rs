@@ -5,4 +5,4 @@ edition = "2018"
 authors = ["Tochukwu Nkemdilim <nkemdilimtochukwu@gmail.com>"]
 
 [dependencies]
-wifi-rs = { path = "../../../wifi-rs" }
+wifi-rs = { path = "../.." }
