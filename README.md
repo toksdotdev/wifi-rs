@@ -16,7 +16,7 @@ A Rust crate to interface with and manage Wi-Fi networks using native OS APIs.
 
 ## Supported Network Types
 
-**Open**, **WEP**, **WPA/WPA2-PSK**, and **WPA3-SAE** networks are supported (IP configuration obtained via DHCP).
+**Open**, **WEP**, **WPA/WPA2-PSK**, and **WPA3-SAE** personal networks are supported (IP configuration obtained via DHCP; enterprise/802.1X networks are not supported).
 
 ## Example
 
@@ -31,14 +31,8 @@ fn main() -> Result<(), WifiConnectionError> {
     let mut wifi = WiFi::new(config);
 
     match wifi.connect("AndroidAPSD22", "belm4235") {
-        Ok(result) => println!(
-            "{}",
-            if result == true {
-                "Connection Successful."
-            } else {
-                "Invalid password."
-            }
-        ),
+        Ok(true) => println!("Connection successful."),
+        Ok(false) => println!("Could not connect (wrong password, unavailable network, incompatible security, or timeout)."),
         Err(err) => println!("The following error occurred: {:?}", err),
     }
 

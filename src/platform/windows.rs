@@ -12,7 +12,7 @@ use std::slice;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 use windows_sys::core::{GUID, PWSTR};
-use windows_sys::Win32::Foundation::{BOOL, ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{BOOL, ERROR_NOT_FOUND, ERROR_SUCCESS, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceGuidToLuid, ConvertInterfaceLuidToAlias,
 };
@@ -25,16 +25,18 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     wlan_notification_acm_connection_complete, WlanCloseHandle, WlanConnect, WlanDeleteProfile,
     WlanDisconnect, WlanEnumInterfaces, WlanFreeMemory, WlanGetAvailableNetworkList,
     WlanGetProfile, WlanHostedNetworkForceStart, WlanHostedNetworkForceStop,
-    WlanHostedNetworkInitSettings, WlanHostedNetworkSetProperty, WlanHostedNetworkSetSecondaryKey,
-    WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification, WlanSetInterface, WlanSetProfile,
-    DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_80211_SHARED_KEY, DOT11_AUTH_ALGO_RSNA_PSK,
-    DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK, DOT11_CIPHER_ALGO_NONE,
-    DOT11_CIPHER_ALGO_TKIP, DOT11_CIPHER_ALGO_WEP, DOT11_CIPHER_ALGO_WEP104,
-    DOT11_CIPHER_ALGO_WEP40, DOT11_SSID, L2_NOTIFICATION_DATA, WLAN_AVAILABLE_NETWORK,
-    WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_NOTIFICATION_DATA, WLAN_CONNECTION_PARAMETERS,
-    WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS, WLAN_HOSTED_NETWORK_REASON, WLAN_INTERFACE_INFO,
-    WLAN_INTERFACE_INFO_LIST, WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE,
-    WLAN_PHY_RADIO_STATE, WLAN_RADIO_STATE, WLAN_REASON_CODE_SUCCESS,
+    WlanHostedNetworkInitSettings, WlanHostedNetworkQueryProperty,
+    WlanHostedNetworkQuerySecondaryKey, WlanHostedNetworkSetProperty,
+    WlanHostedNetworkSetSecondaryKey, WlanOpenHandle, WlanQueryInterface, WlanRegisterNotification,
+    WlanSetInterface, WlanSetProfile, DOT11_AUTH_ALGO_80211_OPEN, DOT11_AUTH_ALGO_80211_SHARED_KEY,
+    DOT11_AUTH_ALGO_RSNA_PSK, DOT11_AUTH_ALGO_WPA3_SAE, DOT11_AUTH_ALGO_WPA_PSK,
+    DOT11_CIPHER_ALGO_NONE, DOT11_CIPHER_ALGO_TKIP, DOT11_CIPHER_ALGO_WEP,
+    DOT11_CIPHER_ALGO_WEP104, DOT11_CIPHER_ALGO_WEP40, DOT11_SSID, L2_NOTIFICATION_DATA,
+    WLAN_AVAILABLE_NETWORK, WLAN_AVAILABLE_NETWORK_LIST, WLAN_CONNECTION_NOTIFICATION_DATA,
+    WLAN_CONNECTION_PARAMETERS, WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS,
+    WLAN_HOSTED_NETWORK_REASON, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
+    WLAN_NOTIFICATION_SOURCE_ACM, WLAN_NOTIFICATION_SOURCE_NONE, WLAN_PHY_RADIO_STATE,
+    WLAN_PROFILE_USER, WLAN_RADIO_STATE, WLAN_REASON_CODE_SUCCESS,
 };
 
 const WLAN_API_VERSION_2: u32 = 2;
@@ -70,6 +72,18 @@ enum ProfileSecurity {
     Wpa3SaeAes,
 }
 
+struct ExistingProfile {
+    xml: String,
+    /// Preserves per-user (`WLAN_PROFILE_USER`) vs all-user (`0`) scope.
+    set_flags: u32,
+}
+
+struct HostedNetworkBackup {
+    enabled: Option<BOOL>,
+    connection_settings: Option<WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS>,
+    secondary_key: Option<(Vec<u8>, BOOL, BOOL)>,
+}
+
 struct WlanHandle(HANDLE);
 
 impl WlanHandle {
@@ -92,6 +106,15 @@ impl WlanHandle {
 
     fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    fn close(mut self) -> u32 {
+        if self.0.is_null() {
+            return ERROR_SUCCESS;
+        }
+        let h = self.0;
+        self.0 = null_mut();
+        unsafe { WlanCloseHandle(h, null()) }
     }
 }
 
@@ -138,12 +161,13 @@ struct ConnectWaitContext {
 }
 
 /// Owns the WLAN handle and notification callback context together so that
-/// unregistration AND `WlanCloseHandle` are guaranteed to complete before
-/// `context` is freed on every normal, error, and unwind path.
+/// unregistration and `WlanCloseHandle` are guaranteed to complete before
+/// `context` is freed. If both teardown calls fail, the context is intentionally
+/// retained (leaked) rather than risking a use-after-free in a late callback.
 struct NotificationSession {
     handle: Option<WlanHandle>,
     registered: bool,
-    context: Box<ConnectWaitContext>,
+    context: Option<Box<ConnectWaitContext>>,
 }
 
 impl NotificationSession {
@@ -151,23 +175,25 @@ impl NotificationSession {
         let mut session = NotificationSession {
             handle: Some(handle),
             registered: false,
-            context: Box::new(ConnectWaitContext {
+            context: Some(Box::new(ConnectWaitContext {
                 interface_guid: guid,
                 profile_name: ssid.to_string(),
                 ssid_bytes: ssid.as_bytes().to_vec(),
                 state: Mutex::new(None),
                 condvar: Condvar::new(),
-            }),
+            })),
         };
 
         let raw_handle = session.handle.as_ref().unwrap().raw();
+        let ctx_ptr =
+            (&**session.context.as_ref().unwrap() as *const ConnectWaitContext) as *const c_void;
         let status = unsafe {
             WlanRegisterNotification(
                 raw_handle,
                 WLAN_NOTIFICATION_SOURCE_ACM,
                 1,
                 Some(wlan_connect_callback),
-                (&*session.context as *const ConnectWaitContext) as *const c_void,
+                ctx_ptr,
                 null(),
                 null_mut(),
             )
@@ -180,15 +206,24 @@ impl NotificationSession {
     }
 
     fn handle(&self) -> &WlanHandle {
-        self.handle.as_ref().expect("WLAN handle active during session")
+        self.handle
+            .as_ref()
+            .expect("WLAN handle active during session")
+    }
+
+    fn context(&self) -> &ConnectWaitContext {
+        self.context
+            .as_deref()
+            .expect("callback context active during session")
     }
 }
 
 impl Drop for NotificationSession {
     fn drop(&mut self) {
+        let mut teardown_confirmed = !self.registered;
         if let Some(handle) = self.handle.take() {
             if self.registered {
-                unsafe {
+                let unreg_status = unsafe {
                     WlanRegisterNotification(
                         handle.raw(),
                         WLAN_NOTIFICATION_SOURCE_NONE,
@@ -197,13 +232,23 @@ impl Drop for NotificationSession {
                         null(),
                         null(),
                         null_mut(),
-                    );
+                    )
+                };
+                if unreg_status == ERROR_SUCCESS {
+                    teardown_confirmed = true;
                 }
             }
-            // Close the WLAN handle BEFORE `self.context` drops.
-            // Even if unregistration returned an error, `WlanCloseHandle`
-            // waits for any in-flight callbacks on this handle to finish.
-            drop(handle);
+            let close_status = handle.close();
+            if close_status == ERROR_SUCCESS {
+                teardown_confirmed = true;
+            }
+        }
+        if !teardown_confirmed {
+            // Neither unregistration nor WlanCloseHandle confirmed teardown;
+            // retain the context allocation so a late callback cannot UAF.
+            if let Some(ctx) = self.context.take() {
+                let _ = Box::into_raw(ctx);
+            }
         }
     }
 }
@@ -720,8 +765,12 @@ fn detect_network_security(
     }))
 }
 
-fn get_existing_profile_xml(handle: &WlanHandle, guid: &GUID, profile_name: &str) -> Option<String> {
-    let profile_wide = str_to_wide_null(profile_name).ok()?;
+fn get_existing_profile(
+    handle: &WlanHandle,
+    guid: &GUID,
+    profile_name: &str,
+) -> Result<Option<ExistingProfile>, io::Error> {
+    let profile_wide = str_to_wide_null(profile_name)?;
     let mut xml_ptr: PWSTR = null_mut();
     let mut flags: u32 = 0;
     let status = unsafe {
@@ -735,27 +784,39 @@ fn get_existing_profile_xml(handle: &WlanHandle, guid: &GUID, profile_name: &str
             null_mut(),
         )
     };
-    if status != ERROR_SUCCESS || xml_ptr.is_null() {
-        return None;
+    if status == ERROR_NOT_FOUND {
+        return Ok(None);
+    }
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    if xml_ptr.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WlanGetProfile succeeded with null XML pointer",
+        ));
     }
     let _mem = WlanMemory::new(xml_ptr);
-    Some(wide_ptr_to_string(xml_ptr))
+    Ok(Some(ExistingProfile {
+        xml: wide_ptr_to_string(xml_ptr),
+        set_flags: flags & WLAN_PROFILE_USER,
+    }))
 }
 
 fn restore_or_delete_profile(
     handle: &WlanHandle,
     guid: &GUID,
     profile_name: &str,
-    previous_xml: Option<&str>,
+    previous: Option<&ExistingProfile>,
 ) {
-    if let Some(prev_xml) = previous_xml {
-        if let Ok(xml_wide) = str_to_wide_null(prev_xml) {
+    if let Some(prev) = previous {
+        if let Ok(xml_wide) = str_to_wide_null(&prev.xml) {
             let mut reason_code: u32 = 0;
             unsafe {
                 WlanSetProfile(
                     handle.raw(),
                     guid,
-                    0,
+                    prev.set_flags,
                     xml_wide.as_ptr(),
                     null(),
                     1,
@@ -767,6 +828,129 @@ fn restore_or_delete_profile(
     } else if let Ok(name_wide) = str_to_wide_null(profile_name) {
         unsafe {
             WlanDeleteProfile(handle.raw(), guid, name_wide.as_ptr(), null());
+        }
+    }
+}
+
+fn backup_hosted_network(handle: &WlanHandle) -> HostedNetworkBackup {
+    let mut enabled = None;
+    {
+        let mut size: u32 = 0;
+        let mut ptr: *mut c_void = null_mut();
+        let status = unsafe {
+            WlanHostedNetworkQueryProperty(
+                handle.raw(),
+                wlan_hosted_network_opcode_enable,
+                &mut size,
+                &mut ptr,
+                null_mut(),
+                null(),
+            )
+        };
+        if status == ERROR_SUCCESS && !ptr.is_null() {
+            let _mem = WlanMemory::new(ptr);
+            if (size as usize) >= size_of::<BOOL>() {
+                enabled = Some(unsafe { *(ptr as *const BOOL) });
+            }
+        }
+    }
+
+    let mut connection_settings = None;
+    {
+        let mut size: u32 = 0;
+        let mut ptr: *mut c_void = null_mut();
+        let status = unsafe {
+            WlanHostedNetworkQueryProperty(
+                handle.raw(),
+                wlan_hosted_network_opcode_connection_settings,
+                &mut size,
+                &mut ptr,
+                null_mut(),
+                null(),
+            )
+        };
+        if status == ERROR_SUCCESS && !ptr.is_null() {
+            let _mem = WlanMemory::new(ptr);
+            if (size as usize) >= size_of::<WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS>() {
+                connection_settings =
+                    Some(unsafe { *(ptr as *const WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS) });
+            }
+        }
+    }
+
+    let mut secondary_key = None;
+    {
+        let mut key_len: u32 = 0;
+        let mut key_ptr: *mut u8 = null_mut();
+        let mut is_passphrase: BOOL = 0;
+        let mut is_persistent: BOOL = 0;
+        let mut fail_reason: WLAN_HOSTED_NETWORK_REASON = wlan_hosted_network_reason_success;
+        let status = unsafe {
+            WlanHostedNetworkQuerySecondaryKey(
+                handle.raw(),
+                &mut key_len,
+                &mut key_ptr,
+                &mut is_passphrase,
+                &mut is_persistent,
+                &mut fail_reason,
+                null(),
+            )
+        };
+        if status == ERROR_SUCCESS
+            && fail_reason == wlan_hosted_network_reason_success
+            && !key_ptr.is_null()
+            && key_len > 0
+        {
+            let _mem = WlanMemory::new(key_ptr);
+            let bytes = unsafe { slice::from_raw_parts(key_ptr, key_len as usize) }.to_vec();
+            secondary_key = Some((bytes, is_passphrase, is_persistent));
+        }
+    }
+
+    HostedNetworkBackup {
+        enabled,
+        connection_settings,
+        secondary_key,
+    }
+}
+
+fn restore_hosted_network(handle: &WlanHandle, backup: &HostedNetworkBackup) {
+    let mut fail_reason: WLAN_HOSTED_NETWORK_REASON = wlan_hosted_network_reason_success;
+    if let Some(ref conn_settings) = backup.connection_settings {
+        unsafe {
+            WlanHostedNetworkSetProperty(
+                handle.raw(),
+                wlan_hosted_network_opcode_connection_settings,
+                size_of::<WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS>() as u32,
+                conn_settings as *const WLAN_HOSTED_NETWORK_CONNECTION_SETTINGS as *const c_void,
+                &mut fail_reason,
+                null(),
+            );
+        }
+    }
+    if let Some((ref key_bytes, is_passphrase, is_persistent)) = backup.secondary_key {
+        unsafe {
+            WlanHostedNetworkSetSecondaryKey(
+                handle.raw(),
+                key_bytes.len() as u32,
+                key_bytes.as_ptr(),
+                is_passphrase,
+                is_persistent,
+                &mut fail_reason,
+                null(),
+            );
+        }
+    }
+    if let Some(enabled) = backup.enabled {
+        unsafe {
+            WlanHostedNetworkSetProperty(
+                handle.raw(),
+                wlan_hosted_network_opcode_enable,
+                size_of::<BOOL>() as u32,
+                &enabled as *const BOOL as *const c_void,
+                &mut fail_reason,
+                null(),
+            );
         }
     }
 }
@@ -854,6 +1038,7 @@ impl Windows {
         ssid: &str,
         password: &str,
         security: ProfileSecurity,
+        set_flags: u32,
     ) -> Result<(), WifiConnectionError> {
         let xml = build_wifi_profile(ssid, password, security);
         let xml_wide =
@@ -864,7 +1049,7 @@ impl Windows {
             WlanSetProfile(
                 handle.raw(),
                 guid,
-                0,
+                set_flags,
                 xml_wide.as_ptr(),
                 null(),
                 1,
@@ -959,19 +1144,22 @@ impl Connectivity for Windows {
             None => return Ok(false),
         };
 
-        let previous_profile = get_existing_profile_xml(&handle, &guid, ssid);
-        Self::set_profile(&handle, &guid, ssid, password, security)?;
+        let previous_profile = get_existing_profile(&handle, &guid, ssid)
+            .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?;
+        let set_flags = previous_profile.as_ref().map_or(0, |p| p.set_flags);
+
+        Self::set_profile(&handle, &guid, ssid, password, security, set_flags)?;
 
         let session = match NotificationSession::new(handle, guid, ssid) {
             Ok(s) => s,
             Err(err) => {
-                // Handle was dropped on error; open a temporary handle to restore profile.
+                // Handle was closed on error; open a temporary handle to restore profile.
                 if let Ok(cleanup_handle) = WlanHandle::open() {
                     restore_or_delete_profile(
                         &cleanup_handle,
                         &guid,
                         ssid,
-                        previous_profile.as_deref(),
+                        previous_profile.as_ref(),
                     );
                 }
                 return Err(WifiConnectionError::FailedToConnect(err.to_string()));
@@ -992,7 +1180,7 @@ impl Connectivity for Windows {
         let connect_status =
             unsafe { WlanConnect(session.handle().raw(), &guid, &params, null()) };
         if connect_status != ERROR_SUCCESS {
-            restore_or_delete_profile(session.handle(), &guid, ssid, previous_profile.as_deref());
+            restore_or_delete_profile(session.handle(), &guid, ssid, previous_profile.as_ref());
             return Err(WifiConnectionError::FailedToConnect(
                 io::Error::from_raw_os_error(connect_status as i32).to_string(),
             ));
@@ -1000,7 +1188,7 @@ impl Connectivity for Windows {
 
         let deadline = Instant::now() + CONNECT_TIMEOUT;
         let mut guard = session
-            .context
+            .context()
             .state
             .lock()
             .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?;
@@ -1014,7 +1202,7 @@ impl Connectivity for Windows {
             }
             let remaining = deadline - now;
             let (next_guard, timeout_res) = session
-                .context
+                .context()
                 .condvar
                 .wait_timeout(guard, remaining)
                 .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?;
@@ -1041,7 +1229,7 @@ impl Connectivity for Windows {
             });
             Ok(true)
         } else {
-            restore_or_delete_profile(session.handle(), &guid, ssid, previous_profile.as_deref());
+            restore_or_delete_profile(session.handle(), &guid, ssid, previous_profile.as_ref());
             Ok(false)
         }
     }
@@ -1067,9 +1255,7 @@ impl Connectivity for Windows {
 
 /// Wireless hotspot functionality for a wifi interface.
 impl WifiHotspot for Windows {
-    /// Creates wireless hotspot service for host machine. This only creates the wifi network,
-    /// and isn't responsible for initiating the serving of the wifi network process.
-    /// To begin serving the hotspot, use ```start_hotspot()```.
+    /// Creates and starts a wireless hosted network on Windows.
     fn create_hotspot(
         &mut self,
         ssid: &str,
@@ -1081,6 +1267,7 @@ impl WifiHotspot for Windows {
         let key_bytes = validate_hosted_network_passphrase(password)?;
 
         let handle = WlanHandle::open().map_err(|_| WifiHotspotError::CreationFailed)?;
+        let backup = backup_hosted_network(&handle);
         let mut fail_reason: WLAN_HOSTED_NETWORK_REASON = wlan_hosted_network_reason_success;
 
         let init_status =
@@ -1101,6 +1288,7 @@ impl WifiHotspot for Windows {
             )
         };
         if enable_status != ERROR_SUCCESS || fail_reason != wlan_hosted_network_reason_success {
+            restore_hosted_network(&handle, &backup);
             return Err(WifiHotspotError::CreationFailed);
         }
 
@@ -1119,6 +1307,7 @@ impl WifiHotspot for Windows {
             )
         };
         if settings_status != ERROR_SUCCESS || fail_reason != wlan_hosted_network_reason_success {
+            restore_hosted_network(&handle, &backup);
             return Err(WifiHotspotError::CreationFailed);
         }
 
@@ -1134,18 +1323,28 @@ impl WifiHotspot for Windows {
             )
         };
         if key_status != ERROR_SUCCESS || fail_reason != wlan_hosted_network_reason_success {
+            restore_hosted_network(&handle, &backup);
             return Err(WifiHotspotError::CreationFailed);
         }
 
-        Self::try_turn_on_network_if_down()?;
+        if let Err(err) = Self::try_turn_on_network_if_down() {
+            restore_hosted_network(&handle, &backup);
+            return Err(err.into());
+        }
 
         let start_status =
             unsafe { WlanHostedNetworkForceStart(handle.raw(), &mut fail_reason, null()) };
         if start_status != ERROR_SUCCESS {
+            restore_hosted_network(&handle, &backup);
             return Err(WifiHotspotError::CreationFailed);
         }
 
-        Ok(fail_reason == wlan_hosted_network_reason_success)
+        if fail_reason != wlan_hosted_network_reason_success {
+            restore_hosted_network(&handle, &backup);
+            return Ok(false);
+        }
+
+        Ok(true)
     }
 
     /// Start serving publicly an already created wireless hotspot.

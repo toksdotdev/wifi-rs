@@ -45,6 +45,10 @@ const SCAN_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// the same hotspot previously created.
 const HOTSPOT_GROUP: &str = "Hotspot";
 
+/// Deterministic UUID namespace prefix (`"wifirs"` in ASCII hex + v5 nibble)
+/// used to identify hotspot profiles owned by `wifi-rs`.
+const MANAGED_HOTSPOT_UUID_PREFIX: &str = "77696669-7273-5";
+
 type SavedSettings = HashMap<String, HashMap<String, OwnedValue>>;
 
 #[derive(Debug)]
@@ -123,6 +127,13 @@ enum SecurityMode {
     Sae,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivationOutcome {
+    Activated,
+    Failed,
+    TimedOut,
+}
+
 struct MatchedAccessPoint {
     path: OwnedObjectPath,
     security: SecurityMode,
@@ -132,6 +143,7 @@ struct MatchedAccessPoint {
 enum ScanOutcome {
     Matched(MatchedAccessPoint),
     IncompatibleSecurity,
+    UnsupportedSecurity,
     NotFound,
 }
 
@@ -165,13 +177,17 @@ impl Linux {
             if self.interface_explicit {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("Network interface '{}' is not a Wi-Fi device", self.interface),
+                    format!(
+                        "Network interface '{}' is not a Wi-Fi device",
+                        self.interface
+                    ),
                 ));
             }
         }
 
         if !self.interface_explicit {
-            let devices: Vec<OwnedObjectPath> = nm.call("GetDevices", &()).map_err(dbus_err_to_io)?;
+            let devices: Vec<OwnedObjectPath> =
+                nm.call("GetDevices", &()).map_err(dbus_err_to_io)?;
 
             for dev_path in devices {
                 let dev_proxy =
@@ -220,6 +236,26 @@ fn root_object_path() -> ObjectPath<'static> {
     ObjectPath::from_static_str_unchecked("/")
 }
 
+/// Derive a stable RFC-4122-formatted UUID uniquely owned by `wifi-rs` for a given interface.
+fn managed_hotspot_uuid(interface_name: &str) -> String {
+    // Two independent 64-bit FNV-1a hashes to fill the remaining 76 bits.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in interface_name.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 ^= (b ^ 0x5a) as u64;
+        h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let part3 = (h1 & 0x0fff) as u16;
+    let part4 = (((h1 >> 12) & 0x3fff) | 0x8000) as u16; // RFC 4122 variant 10xx
+    let part5 = h2 & 0x0000_ffff_ffff_ffff;
+    format!(
+        "{}{:03x}-{:04x}-{:012x}",
+        MANAGED_HOTSPOT_UUID_PREFIX, part3, part4, part5
+    )
+}
+
 fn is_unknown_dbus_object(err: &zbus::Error) -> bool {
     match err {
         zbus::Error::FDO(fdo_err) => matches!(
@@ -233,11 +269,23 @@ fn is_unknown_dbus_object(err: &zbus::Error) -> bool {
     }
 }
 
+fn deactivate_connection(
+    bus: &DbusConnection,
+    active_conn_path: &OwnedObjectPath,
+) -> Result<(), io::Error> {
+    let nm = nm_proxy(bus)?;
+    match nm.call::<_, _, ()>("DeactivateConnection", &(active_conn_path.as_ref(),)) {
+        Ok(()) => Ok(()),
+        Err(err) if is_unknown_dbus_object(&err) => Ok(()),
+        Err(err) => Err(dbus_err_to_io(err)),
+    }
+}
+
 fn wait_for_activation(
     bus: &DbusConnection,
     active_conn_path: &OwnedObjectPath,
     timeout: Duration,
-) -> Result<bool, io::Error> {
+) -> Result<ActivationOutcome, io::Error> {
     let deadline = Instant::now() + timeout;
     let active_proxy = Proxy::new(
         bus,
@@ -249,23 +297,25 @@ fn wait_for_activation(
 
     loop {
         match active_proxy.get_property::<u32>("State") {
-            Ok(state) if state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED => return Ok(true),
+            Ok(state) if state == NM_ACTIVE_CONNECTION_STATE_ACTIVATED => {
+                return Ok(ActivationOutcome::Activated)
+            }
             Ok(state)
                 if state == NM_ACTIVE_CONNECTION_STATE_DEACTIVATING
                     || state == NM_ACTIVE_CONNECTION_STATE_DEACTIVATED =>
             {
-                return Ok(false);
+                return Ok(ActivationOutcome::Failed);
             }
             Ok(_) => {}
             Err(err) if is_unknown_dbus_object(&err) => {
                 // NetworkManager removes the ActiveConnection object when activation fails.
-                return Ok(false);
+                return Ok(ActivationOutcome::Failed);
             }
             Err(err) => return Err(dbus_err_to_io(err)),
         }
 
         if Instant::now() >= deadline {
-            return Ok(false);
+            return Ok(ActivationOutcome::TimedOut);
         }
 
         thread::sleep(POLL_INTERVAL);
@@ -296,11 +346,16 @@ fn is_managed_hotspot_settings(settings: &SavedSettings, interface_filter: Optio
     if setting_str(settings, "802-11-wireless", "mode") != Some("ap") {
         return false;
     }
+    let uuid = match setting_str(settings, "connection", "uuid") {
+        Some(u) if u.starts_with(MANAGED_HOTSPOT_UUID_PREFIX) => u,
+        _ => return false,
+    };
     if let Some(target_iface) = interface_filter {
-        if let Some(conn_iface) = setting_str(settings, "connection", "interface-name") {
-            if !conn_iface.is_empty() && conn_iface != target_iface {
-                return false;
-            }
+        if setting_str(settings, "connection", "interface-name") != Some(target_iface) {
+            return false;
+        }
+        if uuid != managed_hotspot_uuid(target_iface) {
+            return false;
         }
     }
     true
@@ -370,16 +425,12 @@ fn find_compatible_saved_wifi_connection(
 ) -> Result<Option<OwnedObjectPath>, io::Error> {
     let target_ssid = ssid.as_bytes();
     for conn_path in list_saved_connections(bus)? {
-        let settings = match get_connection_settings(bus, &conn_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let settings = get_connection_settings(bus, &conn_path)?;
 
         if setting_str(&settings, "connection", "type") != Some("802-11-wireless") {
             continue;
         }
-        if setting_str(&settings, "802-11-wireless", "mode")
-            .unwrap_or("infrastructure")
+        if setting_str(&settings, "802-11-wireless", "mode").unwrap_or("infrastructure")
             != "infrastructure"
         {
             continue;
@@ -415,19 +466,14 @@ fn find_compatible_saved_wifi_connection(
                 {
                     continue;
                 }
-                if let Ok(secrets) =
-                    get_connection_secrets(bus, &conn_path, "802-11-wireless-security")
-                {
-                    let key_field = if security == SecurityMode::Wep {
-                        "wep-key0"
-                    } else {
-                        "psk"
-                    };
-                    if setting_str(&secrets, "802-11-wireless-security", key_field)
-                        == Some(password)
-                    {
-                        return Ok(Some(conn_path));
-                    }
+                let secrets = get_connection_secrets(bus, &conn_path, "802-11-wireless-security")?;
+                let key_field = if security == SecurityMode::Wep {
+                    "wep-key0"
+                } else {
+                    "psk"
+                };
+                if setting_str(&secrets, "802-11-wireless-security", key_field) == Some(password) {
+                    return Ok(Some(conn_path));
                 }
             }
         }
@@ -516,18 +562,19 @@ fn activate_saved_connection(
     .map_err(dbus_err_to_io)
 }
 
-fn determine_security_mode(flags: u32, wpa_flags: u32, rsn_flags: u32) -> SecurityMode {
+fn determine_security_mode(flags: u32, wpa_flags: u32, rsn_flags: u32) -> Option<SecurityMode> {
     if (flags & NM_802_11_AP_FLAGS_PRIVACY) == 0 && wpa_flags == 0 && rsn_flags == 0 {
-        SecurityMode::Open
+        Some(SecurityMode::Open)
     } else if wpa_flags == 0 && rsn_flags == 0 {
-        SecurityMode::Wep
-    } else if (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_SAE) != 0
-        && (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) == 0
-        && (wpa_flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) == 0
+        Some(SecurityMode::Wep)
+    } else if (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) != 0
+        || (wpa_flags & NM_802_11_AP_SEC_KEY_MGMT_PSK) != 0
     {
-        SecurityMode::Sae
+        Some(SecurityMode::WpaPsk)
+    } else if (rsn_flags & NM_802_11_AP_SEC_KEY_MGMT_SAE) != 0 {
+        Some(SecurityMode::Sae)
     } else {
-        SecurityMode::WpaPsk
+        None
     }
 }
 
@@ -559,6 +606,8 @@ fn find_access_point(
     let target_bytes = ssid.as_bytes();
     let mut best: Option<MatchedAccessPoint> = None;
     let mut saw_ssid = false;
+    let mut saw_unsupported = false;
+    let mut last_read_err: Option<io::Error> = None;
 
     for ap_path in aps {
         let ap_proxy = match Proxy::new(
@@ -568,12 +617,19 @@ fn find_access_point(
             NM_ACCESS_POINT_INTERFACE,
         ) {
             Ok(p) => p,
-            Err(_) => continue,
+            Err(err) => {
+                last_read_err = Some(dbus_err_to_io(err));
+                continue;
+            }
         };
 
         let ap_ssid: Vec<u8> = match ap_proxy.get_property("Ssid") {
             Ok(s) => s,
-            Err(_) => continue,
+            Err(err) if is_unknown_dbus_object(&err) => continue,
+            Err(err) => {
+                last_read_err = Some(dbus_err_to_io(err));
+                continue;
+            }
         };
 
         if ap_ssid != target_bytes {
@@ -583,18 +639,33 @@ fn find_access_point(
 
         let flags: u32 = match ap_proxy.get_property("Flags") {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(err) => {
+                last_read_err = Some(dbus_err_to_io(err));
+                continue;
+            }
         };
         let wpa_flags: u32 = match ap_proxy.get_property("WpaFlags") {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(err) => {
+                last_read_err = Some(dbus_err_to_io(err));
+                continue;
+            }
         };
         let rsn_flags: u32 = match ap_proxy.get_property("RsnFlags") {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(err) => {
+                last_read_err = Some(dbus_err_to_io(err));
+                continue;
+            }
         };
         let strength: u8 = ap_proxy.get_property("Strength").unwrap_or(0);
-        let security = determine_security_mode(flags, wpa_flags, rsn_flags);
+        let security = match determine_security_mode(flags, wpa_flags, rsn_flags) {
+            Some(sec) => sec,
+            None => {
+                saw_unsupported = true;
+                continue;
+            }
+        };
 
         if !is_security_compatible(security, has_password) {
             continue;
@@ -611,11 +682,19 @@ fn find_access_point(
         }
     }
 
-    match best {
-        Some(ap) => Ok(ScanOutcome::Matched(ap)),
-        None if saw_ssid => Ok(ScanOutcome::IncompatibleSecurity),
-        None => Ok(ScanOutcome::NotFound),
+    if let Some(ap) = best {
+        return Ok(ScanOutcome::Matched(ap));
     }
+    if saw_unsupported {
+        return Ok(ScanOutcome::UnsupportedSecurity);
+    }
+    if saw_ssid {
+        return Ok(ScanOutcome::IncompatibleSecurity);
+    }
+    if let Some(err) = last_read_err {
+        return Err(err);
+    }
+    Ok(ScanOutcome::NotFound)
 }
 
 fn scan_for_access_point(
@@ -637,7 +716,17 @@ fn scan_for_access_point(
     )
     .map_err(dbus_err_to_io)?;
     let options: HashMap<&str, Value<'_>> = HashMap::new();
-    let _ = wireless_proxy.call::<_, _, ()>("RequestScan", &(options,));
+    match wireless_proxy.call::<_, _, ()>("RequestScan", &(options,)) {
+        Ok(()) => {}
+        Err(err) => {
+            let msg = err.to_string();
+            // NetworkManager rejects overlapping scans with AlreadyInProgress / ScanningNotAllowed
+            // (rate-limited within ~10s of a recent scan); fall back to polling cached/in-flight results.
+            if !msg.contains("AlreadyInProgress") && !msg.contains("ScanningNotAllowed") {
+                return Err(dbus_err_to_io(err));
+            }
+        }
+    }
 
     let mut last_outcome = initial;
     let deadline = Instant::now() + SCAN_TIMEOUT;
@@ -714,18 +803,16 @@ fn build_hotspot_settings<'a>(
     password: &'a str,
     interface_name: &'a str,
     configuration: Option<&'a HotspotConfig>,
-    existing_uuid: Option<&'a str>,
+    uuid: &'a str,
 ) -> HashMap<&'a str, HashMap<&'a str, Value<'a>>> {
     let mut settings: HashMap<&str, HashMap<&str, Value<'_>>> = HashMap::new();
 
     let mut connection: HashMap<&str, Value<'_>> = HashMap::new();
     connection.insert("id", Value::from(HOTSPOT_GROUP));
+    connection.insert("uuid", Value::from(uuid));
     connection.insert("type", Value::from("802-11-wireless"));
     connection.insert("interface-name", Value::from(interface_name));
     connection.insert("autoconnect", Value::from(false));
-    if let Some(uuid) = existing_uuid {
-        connection.insert("uuid", Value::from(uuid));
-    }
     settings.insert("connection", connection);
 
     let mut wireless: HashMap<&str, Value<'_>> = HashMap::new();
@@ -770,6 +857,44 @@ fn build_hotspot_settings<'a>(
     settings.insert("ipv6", ipv6);
 
     settings
+}
+
+fn capture_complete_hotspot_backup(
+    bus: &DbusConnection,
+    conn_path: &OwnedObjectPath,
+    mut settings: SavedSettings,
+) -> Result<SavedSettings, io::Error> {
+    if settings.contains_key("802-11-wireless-security") {
+        let secrets = get_connection_secrets(bus, conn_path, "802-11-wireless-security")?;
+        let sec_secrets = secrets
+            .get("802-11-wireless-security")
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Missing security secrets for existing hotspot profile",
+                )
+            })?;
+
+        let has_key = sec_secrets.contains_key("psk") || sec_secrets.contains_key("wep-key0");
+        if !has_key {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Existing secured hotspot profile returned no passphrase/key secret",
+            ));
+        }
+
+        let entry = settings
+            .entry("802-11-wireless-security".to_string())
+            .or_default();
+        for (k, v) in sec_secrets {
+            let cloned = v.try_clone().map_err(|err| {
+                io::Error::new(io::ErrorKind::Other, err.to_string())
+            })?;
+            entry.insert(k.clone(), cloned);
+        }
+    }
+
+    Ok(settings)
 }
 
 /// Wifi interface for linux operating system.
@@ -834,6 +959,12 @@ impl Connectivity for Linux {
         let (security, hidden, specific_object) = match scan_outcome {
             ScanOutcome::Matched(ref ap) => (ap.security, false, ap.path.as_ref()),
             ScanOutcome::IncompatibleSecurity => return Ok(false),
+            ScanOutcome::UnsupportedSecurity => {
+                return Err(WifiConnectionError::FailedToConnect(format!(
+                    "Network '{}' uses an unsupported authentication mode",
+                    ssid
+                )));
+            }
             ScanOutcome::NotFound => {
                 let sec = if has_password {
                     SecurityMode::WpaPsk
@@ -844,8 +975,9 @@ impl Connectivity for Linux {
             }
         };
 
-        if let Ok(Some(saved_path)) =
+        if let Some(saved_path) =
             find_compatible_saved_wifi_connection(&bus, ssid, password, &iface_name, security)
+                .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?
         {
             let active_conn_path = activate_saved_connection(
                 &bus,
@@ -855,14 +987,19 @@ impl Connectivity for Linux {
             )
             .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?;
 
-            let activated = wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT)
-                .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?;
-
-            if activated {
-                self.connection = Some(Connection {});
-                return Ok(true);
+            match wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT)
+                .map_err(|err| WifiConnectionError::FailedToConnect(err.to_string()))?
+            {
+                ActivationOutcome::Activated => {
+                    self.connection = Some(Connection {});
+                    return Ok(true);
+                }
+                ActivationOutcome::Failed => return Ok(false),
+                ActivationOutcome::TimedOut => {
+                    let _ = deactivate_connection(&bus, &active_conn_path);
+                    return Ok(false);
+                }
             }
-            return Ok(false);
         }
 
         let settings = build_connection_settings(ssid, password, &iface_name, security, hidden);
@@ -880,15 +1017,21 @@ impl Connectivity for Linux {
             };
 
         match wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT) {
-            Ok(true) => {
+            Ok(ActivationOutcome::Activated) => {
                 self.connection = Some(Connection {});
                 Ok(true)
             }
-            Ok(false) => {
+            Ok(ActivationOutcome::Failed) => {
+                let _ = delete_saved_connection(&bus, &settings_path);
+                Ok(false)
+            }
+            Ok(ActivationOutcome::TimedOut) => {
+                let _ = deactivate_connection(&bus, &active_conn_path);
                 let _ = delete_saved_connection(&bus, &settings_path);
                 Ok(false)
             }
             Err(err) => {
+                let _ = deactivate_connection(&bus, &active_conn_path);
                 let _ = delete_saved_connection(&bus, &settings_path);
                 Err(WifiConnectionError::FailedToConnect(err.to_string()))
             }
@@ -920,9 +1063,7 @@ impl Connectivity for Linux {
 
 /// Wireless hotspot functionality for a wifi interface.
 impl WifiHotspot for Linux {
-    /// Creates wireless hotspot service for host machine. This only creates the wifi network,
-    /// and isn't responsible for initiating the serving of the wifi network process.
-    /// To begin serving the hotspot, use ```start_hotspot()```.
+    /// Creates and activates a wireless hotspot service on the configured Wi-Fi interface.
     fn create_hotspot(
         &mut self,
         ssid: &str,
@@ -933,35 +1074,17 @@ impl WifiHotspot for Linux {
         let (device_path, iface_name) = self
             .resolve_wifi_device(&bus)
             .map_err(|_| WifiHotspotError::CreationFailed)?;
+        let uuid = managed_hotspot_uuid(&iface_name);
 
         let existing = find_managed_hotspot_connection(&bus, Some(&iface_name))
             .map_err(|_| WifiHotspotError::CreationFailed)?;
 
         if let Some((conn_path, previous_settings)) = existing {
-            let prev_uuid = setting_str(&previous_settings, "connection", "uuid").map(str::to_owned);
-            let mut backup = previous_settings;
-            if let Ok(secrets) =
-                get_connection_secrets(&bus, &conn_path, "802-11-wireless-security")
-            {
-                if let Some(sec_secrets) = secrets.get("802-11-wireless-security") {
-                    let entry = backup
-                        .entry("802-11-wireless-security".to_string())
-                        .or_default();
-                    for (k, v) in sec_secrets {
-                        if let Ok(cloned) = v.try_clone() {
-                            entry.insert(k.clone(), cloned);
-                        }
-                    }
-                }
-            }
+            let backup = capture_complete_hotspot_backup(&bus, &conn_path, previous_settings)
+                .map_err(|_| WifiHotspotError::CreationFailed)?;
 
-            let new_settings = build_hotspot_settings(
-                ssid,
-                password,
-                &iface_name,
-                configuration,
-                prev_uuid.as_deref(),
-            );
+            let new_settings =
+                build_hotspot_settings(ssid, password, &iface_name, configuration, &uuid);
             update_saved_connection_values(&bus, &conn_path, new_settings)
                 .map_err(|_| WifiHotspotError::CreationFailed)?;
 
@@ -979,29 +1102,43 @@ impl WifiHotspot for Linux {
             };
 
             match wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT) {
-                Ok(true) => Ok(true),
-                Ok(false) => {
-                    let _ = update_saved_connection_owned(&bus, &conn_path, &backup);
+                Ok(ActivationOutcome::Activated) => Ok(true),
+                Ok(ActivationOutcome::Failed) => {
+                    update_saved_connection_owned(&bus, &conn_path, &backup)
+                        .map_err(|_| WifiHotspotError::CreationFailed)?;
+                    Ok(false)
+                }
+                Ok(ActivationOutcome::TimedOut) => {
+                    let _ = deactivate_connection(&bus, &active_conn_path);
+                    update_saved_connection_owned(&bus, &conn_path, &backup)
+                        .map_err(|_| WifiHotspotError::CreationFailed)?;
                     Ok(false)
                 }
                 Err(_) => {
+                    let _ = deactivate_connection(&bus, &active_conn_path);
                     let _ = update_saved_connection_owned(&bus, &conn_path, &backup);
                     Err(WifiHotspotError::CreationFailed)
                 }
             }
         } else {
-            let settings = build_hotspot_settings(ssid, password, &iface_name, configuration, None);
+            let settings = build_hotspot_settings(ssid, password, &iface_name, configuration, &uuid);
             let (settings_path, active_conn_path) =
                 add_and_activate_connection(&bus, settings, &device_path, root_object_path())
                     .map_err(|_| WifiHotspotError::CreationFailed)?;
 
             match wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT) {
-                Ok(true) => Ok(true),
-                Ok(false) => {
+                Ok(ActivationOutcome::Activated) => Ok(true),
+                Ok(ActivationOutcome::Failed) => {
+                    let _ = delete_saved_connection(&bus, &settings_path);
+                    Ok(false)
+                }
+                Ok(ActivationOutcome::TimedOut) => {
+                    let _ = deactivate_connection(&bus, &active_conn_path);
                     let _ = delete_saved_connection(&bus, &settings_path);
                     Ok(false)
                 }
                 Err(_) => {
+                    let _ = deactivate_connection(&bus, &active_conn_path);
                     let _ = delete_saved_connection(&bus, &settings_path);
                     Err(WifiHotspotError::CreationFailed)
                 }
@@ -1011,9 +1148,11 @@ impl WifiHotspot for Linux {
 
     /// Start serving publicly an already created wireless hotspot.
     fn start_hotspot() -> Result<bool, WifiHotspotError> {
-        let bus = system_bus().map_err(WifiHotspotError::FailedToStop)?;
-        let saved =
-            find_managed_hotspot_connection(&bus, None).map_err(WifiHotspotError::FailedToStop)?;
+        let map_err = |err: io::Error| WifiHotspotError::Other {
+            kind: WifiError::IoError(err),
+        };
+        let bus = system_bus().map_err(map_err)?;
+        let saved = find_managed_hotspot_connection(&bus, None).map_err(map_err)?;
 
         let (conn_path, _) = match saved {
             Some(found) => found,
@@ -1021,11 +1160,17 @@ impl WifiHotspot for Linux {
         };
 
         let root = root_object_path();
-        let active_conn_path = activate_saved_connection(&bus, &conn_path, root.clone(), root)
-            .map_err(WifiHotspotError::FailedToStop)?;
+        let active_conn_path =
+            activate_saved_connection(&bus, &conn_path, root.clone(), root).map_err(map_err)?;
 
-        wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT)
-            .map_err(WifiHotspotError::FailedToStop)
+        match wait_for_activation(&bus, &active_conn_path, ACTIVATION_TIMEOUT).map_err(map_err)? {
+            ActivationOutcome::Activated => Ok(true),
+            ActivationOutcome::Failed => Ok(false),
+            ActivationOutcome::TimedOut => {
+                let _ = deactivate_connection(&bus, &active_conn_path);
+                Ok(false)
+            }
+        }
     }
 
     /// Stop serving a wireless network.
@@ -1033,11 +1178,10 @@ impl WifiHotspot for Linux {
     /// **NOTE: All users connected will automatically be disconnected.**
     fn stop_hotspot(&mut self) -> Result<bool, WifiHotspotError> {
         let bus = system_bus().map_err(WifiHotspotError::FailedToStop)?;
-        let nm = nm_proxy(&bus).map_err(WifiHotspotError::FailedToStop)?;
-        let iface_filter = self
+        let (device_path, iface_name) = self
             .resolve_wifi_device(&bus)
-            .ok()
-            .map(|(_, iface)| iface);
+            .map_err(WifiHotspotError::FailedToStop)?;
+        let nm = nm_proxy(&bus).map_err(WifiHotspotError::FailedToStop)?;
 
         let active_connections: Vec<OwnedObjectPath> = nm
             .get_property("ActiveConnections")
@@ -1063,6 +1207,14 @@ impl WifiHotspot for Linux {
                 continue;
             }
 
+            let devices: Vec<OwnedObjectPath> = match active_proxy.get_property("Devices") {
+                Ok(devs) => devs,
+                Err(_) => continue,
+            };
+            if !devices.iter().any(|d| d == &device_path) {
+                continue;
+            }
+
             let conn_path: OwnedObjectPath = match active_proxy.get_property("Connection") {
                 Ok(p) => p,
                 Err(_) => continue,
@@ -1073,7 +1225,7 @@ impl WifiHotspot for Linux {
                 Ok(s) => s,
                 Err(_) => continue,
             };
-            if !is_managed_hotspot_settings(&settings, iface_filter.as_deref()) {
+            if !is_managed_hotspot_settings(&settings, Some(&iface_name)) {
                 continue;
             }
 
@@ -1097,18 +1249,25 @@ mod tests {
 
     #[test]
     fn security_mode_classification_and_compatibility() {
-        assert_eq!(determine_security_mode(0, 0, 0), SecurityMode::Open);
+        const KEY_MGMT_802_1X: u32 = 0x0000_0200;
+
+        assert_eq!(determine_security_mode(0, 0, 0), Some(SecurityMode::Open));
         assert_eq!(
             determine_security_mode(NM_802_11_AP_FLAGS_PRIVACY, 0, 0),
-            SecurityMode::Wep
+            Some(SecurityMode::Wep)
         );
         assert_eq!(
             determine_security_mode(NM_802_11_AP_FLAGS_PRIVACY, 0, NM_802_11_AP_SEC_KEY_MGMT_PSK),
-            SecurityMode::WpaPsk
+            Some(SecurityMode::WpaPsk)
         );
         assert_eq!(
             determine_security_mode(NM_802_11_AP_FLAGS_PRIVACY, 0, NM_802_11_AP_SEC_KEY_MGMT_SAE),
-            SecurityMode::Sae
+            Some(SecurityMode::Sae)
+        );
+        // Enterprise 802.1X must not fall back to WPA-PSK
+        assert_eq!(
+            determine_security_mode(NM_802_11_AP_FLAGS_PRIVACY, 0, KEY_MGMT_802_1X),
+            None
         );
 
         assert!(!is_security_compatible(SecurityMode::Open, true));
@@ -1118,11 +1277,36 @@ mod tests {
     }
 
     #[test]
-    fn hotspot_channel_without_band_defaults_to_bg() {
+    fn hotspot_ownership_and_channel_band_default() {
+        let uuid = managed_hotspot_uuid("wlan0");
+        assert!(uuid.starts_with(MANAGED_HOTSPOT_UUID_PREFIX));
+        assert_ne!(uuid, managed_hotspot_uuid("wlp2s0"));
+
         let cfg = HotspotConfig::new(None, Some(Channel::Six));
-        let settings = build_hotspot_settings("MyAP", "secret123", "wlan0", Some(&cfg), None);
+        let settings = build_hotspot_settings("MyAP", "secret123", "wlan0", Some(&cfg), &uuid);
         let wireless = settings.get("802-11-wireless").unwrap();
         assert_eq!(wireless.get("band"), Some(&Value::from("bg")));
         assert_eq!(wireless.get("channel"), Some(&Value::from(6u32)));
+
+        let mut owned: SavedSettings = HashMap::new();
+        let mut conn = HashMap::new();
+        conn.insert("id".to_string(), OwnedValue::from(zbus::zvariant::Str::from(HOTSPOT_GROUP)));
+        conn.insert("type".to_string(), OwnedValue::from(zbus::zvariant::Str::from("802-11-wireless")));
+        conn.insert("interface-name".to_string(), OwnedValue::from(zbus::zvariant::Str::from("wlan0")));
+        conn.insert("uuid".to_string(), OwnedValue::from(zbus::zvariant::Str::from(uuid.as_str())));
+        owned.insert("connection".to_string(), conn);
+        let mut w = HashMap::new();
+        w.insert("mode".to_string(), OwnedValue::from(zbus::zvariant::Str::from("ap")));
+        owned.insert("802-11-wireless".to_string(), w);
+
+        assert!(is_managed_hotspot_settings(&owned, Some("wlan0")));
+        assert!(!is_managed_hotspot_settings(&owned, Some("wlp2s0")));
+
+        // Unrelated Hotspot profile with foreign UUID must be rejected
+        owned
+            .get_mut("connection")
+            .unwrap()
+            .insert("uuid".to_string(), OwnedValue::from(zbus::zvariant::Str::from("11111111-2222-3333-4444-555555555555")));
+        assert!(!is_managed_hotspot_settings(&owned, Some("wlan0")));
     }
 }
