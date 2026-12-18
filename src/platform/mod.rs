@@ -1,16 +1,16 @@
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "macos")]
-mod osx;
+pub(crate) mod macos;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
 
 #[cfg(target_os = "linux")]
-pub use self::linux::{Connection, Linux as WiFi};
+pub use self::linux::Linux as WiFi;
 #[cfg(target_os = "macos")]
-pub use self::osx::{Connection, Osx as WiFi};
+pub use self::macos::Osx as WiFi;
 #[cfg(target_os = "windows")]
-pub use self::windows::{Connection, Windows as WiFi};
+pub use self::windows::Windows as WiFi;
 
 use std::{fmt, io};
 
@@ -23,9 +23,9 @@ pub struct Config<'a> {
 
 #[derive(Debug)]
 pub enum WifiError {
-    // The specified wifi  is currently disabled. Try switching it on.
+    /// The specified wifi is currently disabled. Try switching it on.
     WifiDisabled,
-    /// The wifi interface interface failed to switch on.
+    /// The wifi interface failed to switch on.
     #[cfg(target_os = "windows")]
     InterfaceFailedToOn,
     /// IO Error occurred.

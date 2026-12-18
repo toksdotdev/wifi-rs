@@ -1,10 +1,4 @@
-#[cfg(target_os = "windows")]
-mod handlers;
-mod providers;
-#[cfg(target_os = "windows")]
-mod stubs;
-
-use crate::platforms::WifiError;
+use crate::platform::WifiError;
 use std::{fmt, io};
 
 /// Wireless network connectivity functionality.
@@ -19,7 +13,7 @@ pub trait Connectivity: fmt::Debug {
 /// Error that occurs when attempting to connect to a wireless network.
 #[derive(Debug)]
 pub enum WifiConnectionError {
-    /// Adding the newtork profile failed.
+    /// Adding the network profile failed.
     #[cfg(target_os = "windows")]
     AddNetworkProfileFailed,
     /// Failed to connect to wireless network.
@@ -28,7 +22,6 @@ pub enum WifiConnectionError {
     FailedToDisconnect(String),
     /// A wireless error occurred.
     Other { kind: WifiError },
-    // SsidNotFound,
 }
 
 impl From<io::Error> for WifiConnectionError {

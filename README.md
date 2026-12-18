@@ -1,30 +1,26 @@
 # WiFi-rs
 
-A rust crate to interface and manage Wi-Fi networks.
+A Rust crate to interface with and manage Wi-Fi networks using native OS APIs.
 
-This is a command-line counterpart of managing networks instead of via a GUI.
+## Native Backends
+
+- **macOS**: CoreWLAN (`CWWiFiClient`, `CWInterface`)
+- **Linux**: NetworkManager over D-Bus (`org.freedesktop.NetworkManager`)
+- **Windows**: Native WiFi API (`wlanapi.dll`) and IP Helper (`iphlpapi.dll`)
 
 ## Features
 
-- Connect to a WiFi (`Windows`, `Linux`, `MacOS`).
-- Disconnect from a WiFi network (`Windows`, `Linux`, `MacOS`).
-- Create hotspot (`Windows`, `Linux`).
+- Connect to a Wi-Fi network (`Windows`, `Linux`, `macOS`).
+- Disconnect from a Wi-Fi network (`Windows`, `Linux`, `macOS`).
+- Create, start, and stop a hotspot (`Windows`, `Linux`).
 
-## Currently supported network types
+## Supported Network Types
 
-Note that only **open**, **WEP** and **WPA-PSK** networks are supported at the moment.
-
-> It is also supposed that IP configuration is obtained via DHCP.
-
-## Supported Operating Systems
-
-- Windows
-- Linux
-- MacOS
+**Open**, **WEP**, **WPA/WPA2-PSK**, and **WPA3-SAE** networks are supported (IP configuration obtained via DHCP).
 
 ## Example
 
-```Rust
+```rust
 use wifi_rs::{prelude::*, WiFi};
 
 fn main() -> Result<(), WifiConnectionError> {
@@ -49,37 +45,6 @@ fn main() -> Result<(), WifiConnectionError> {
     Ok(())
 }
 ```
-
-## Todos
-
-### Windows
-
-- [x] Support for Windows.
-- [x] Bundle windows profile sample as literals.
-- [x] Add hotspot functionality.
-- [x] Use `tempfile` crate on windows to generate windows profile temporary file.
-- [x] Fix the implementation for `is_wifi_enabled` for windows.
-- [x] Add implementation for WifiInterface trait.
-- [ ] Add get network type feature.
-
-### Linux
-
-- [x] Support for linux.
-- [x] Add disconnect feature.
-- [x] Add hotspot functionality.
-- [ ] Add get network type feature.
-
-### MacOS
-
-- [x] Add support for MacOS.
-- [ ] Add hotspot functionality.
-- [ ] Add get network type feature.
-
-### General
-
-- [x] Return detailed error messages.
-- [x] Write documentation.
-- [x] Update `wifi-CLI` with recent updates.
 
 ## Contribution
 
